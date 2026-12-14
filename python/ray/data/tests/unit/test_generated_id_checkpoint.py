@@ -251,6 +251,61 @@ def test_drop_committed_rows_uses_each_row_groups_mask():
     assert kept.equals(expected)
 
 
+def test_drop_committed_rows_uses_row_ids_in_a_single_group_slice():
+    """A slice can start partway through a row group and end past its mask."""
+    ids = _build_generated_ids(PATH, 1, NUM_ROW_GROUPS, 8, 0, 8)
+    table = pa.table({"generated_id": ids, "value": range(8)}).slice(2, 5)
+    masks = {f"{PATH}#rg1": np.array([True, False, False, True, True])}
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.equals(table.take([0, 3, 4]))
+
+
+def test_drop_committed_rows_in_sliced_mixed_chunks():
+    """The same local dictionary codes can mean different files across chunks."""
+    other = "other/a.parquet"
+    first = pa.concat_tables(
+        [_rows(PATH, 0, [3, 0, 1]), _rows(PATH, 1, [0, 1, 2])]
+    ).combine_chunks()
+    second = pa.concat_tables(
+        [_rows(other, 0, [1, 0]), _rows(other, 1, [1, 2, 3])]
+    ).combine_chunks()
+    table = pa.concat_tables([first, first.slice(0, 0), second]).slice(1, 9)
+    masks = {
+        f"{PATH}#rg0": np.array([False, True]),
+        f"{PATH}#rg1": np.array([True, False, True]),
+        f"{other}#rg0": np.array([True, False]),
+    }
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.combine_chunks().equals(table.take([0, 3, 5, 7, 8]))
+
+
+def test_drop_committed_rows_in_interleaved_chunk_preserves_order():
+    """Sorting by file and row group must not reorder the surviving rows."""
+    other = "bucket/dir/b.parquet"
+    table = pa.concat_tables(
+        [
+            _rows(PATH, 1, [2, 0]),
+            _rows(other, 1, [2, 0]),
+            _rows(PATH, 0, [1, 2]),
+            _rows(PATH, 1, [3, -1, 2]),
+            _rows(other, 1, [3, 2]),
+        ]
+    ).combine_chunks()
+    masks = {
+        f"{PATH}#rg1": np.array([False, False, True]),
+        f"{other}#rg1": np.array([True, False, False, True]),
+        f"{PATH}#rg0": np.array([], dtype=bool),
+    }
+
+    kept = _drop_committed_rows(table, "generated_id", masks)
+
+    assert kept.equals(table.take([1, 2, 4, 5, 6, 7, 10]))
+
+
 def test_drop_committed_rows_keeps_rows_outside_the_mask():
     """Rows past the end of a mask, or with a negative row_id, are kept: a
     bad id must never drop a row that isn't committed."""
