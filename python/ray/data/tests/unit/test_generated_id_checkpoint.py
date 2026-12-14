@@ -196,6 +196,24 @@ def test_checkpoint_skips_hidden_values_in_sliced_null_masks():
     ]
 
 
+def test_checkpoint_preserves_mask_alignment_across_sliced_chunks():
+    """Unit IDs and masks can have different chunk boundaries after slicing."""
+    ids = pa.chunked_array([["a", "b", "c"], ["d", "e"]])
+    masks = pa.chunked_array(
+        [[[False], [True, False]], [None, [False, True, True], [True]]],
+        type=pa.large_list(pa.bool_()),
+    )
+    compacted = pa.table({"unit_id": ids, "partial_mask": masks}).slice(1, 3)
+
+    checkpoint = _checkpoint_from_compacted(compacted)
+
+    assert checkpoint.done_unit_ids.to_pylist() == ["c"]
+    assert checkpoint.partial_masks.to_pylist() == [
+        {"unit_id": "b", "partial_mask": [True, False]},
+        {"unit_id": "d", "partial_mask": [False, True, True]},
+    ]
+
+
 def test_empty_checkpoint_skips_nothing():
     checkpoint = GeneratedIdCheckpoint()
 
