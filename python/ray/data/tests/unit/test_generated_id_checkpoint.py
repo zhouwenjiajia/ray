@@ -185,6 +185,21 @@ def test_compacted_path_matches_the_source_path(path):
     assert _checkpoint_from_compacted(compacted).done_unit_ids.to_pylist() == [path]
 
 
+def test_partial_masks_use_64_bit_offsets():
+    """Combined masks can cover 2**31 rows even with few committed IDs.
+
+    Check the offset width on real compaction output without allocating
+    billions of booleans in a unit test.
+    """
+    compacted = _compact(
+        _ids(PATH, [(0, [0, 1, 2, 3]), (1, [2])]),
+        _ids("b.parquet", [(0, [0, 3])]),
+    )
+    masks = compacted["partial_mask"].combine_chunks()
+
+    assert masks.offsets.equals(pa.array([0, 0, 4, 8], type=pa.int64()))
+
+
 def test_partial_mask_lookup_indexes_masks_by_unit_id():
     """Masks come back as numpy arrays, also across table chunks."""
     other = "bucket/dir/b.parquet"

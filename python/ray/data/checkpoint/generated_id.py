@@ -171,10 +171,12 @@ class GeneratedIdCheckpoint:
 
 # One row per done or partly done read unit, built by ``_compact_file_ids``.
 # ``partial_mask`` is null when every row of the unit is committed.
+# Combining chunks can span more than 2**31 - 1 mask values even when
+# each row group fits in int32. Use 64-bit offsets for the combined list.
 _COMPACTED_CHECKPOINT_SCHEMA = pa.schema(
     [
         ("unit_id", pa.string()),
-        ("partial_mask", pa.list_(pa.bool_())),
+        ("partial_mask", pa.large_list(pa.bool_())),
     ]
 )
 
@@ -257,9 +259,9 @@ def _compact_file_ids(ids: Union[pa.Array, pa.ChunkedArray]) -> pa.Table:
     # Python bools.
     num_done = len(unit_ids) - len(partial_masks)
     mask_lengths = [0] * num_done + [len(mask) for mask in partial_masks]
-    offsets = np.concatenate([[0], np.cumsum(mask_lengths)]).astype(np.int32)
+    offsets = np.cumsum([0] + mask_lengths, dtype=np.int64)
     values = np.concatenate(partial_masks) if partial_masks else np.array([], bool)
-    masks = pa.ListArray.from_arrays(
+    masks = pa.LargeListArray.from_arrays(
         pa.array(offsets),
         pa.array(values, type=pa.bool_()),
         mask=pa.array([True] * num_done + [False] * len(partial_masks)),
