@@ -163,6 +163,57 @@ def test_checkpoint_names_done_row_groups_and_partial_masks():
     ]
 
 
+def test_checkpoint_reuses_partial_mask_bits():
+    """Dropping completed units should only rebuild the list offsets."""
+    compacted = _compact_file_ids(
+        _ids(PATH, [(0, [0, 1, 2, 3]), (1, [0, 3]), (2, [2])])
+    )
+    original = compacted["partial_mask"].chunk(0)
+
+    checkpoint = _checkpoint_from_compacted(compacted)
+
+    masks = checkpoint.partial_masks["partial_mask"].chunk(0)
+    assert masks.offsets.to_pylist() == [0, 4, 8]
+    assert masks.values.buffers()[1].address == original.values.buffers()[1].address
+
+
+def test_checkpoint_skips_hidden_values_in_sliced_null_masks():
+    """A null list can own values that must not shift the next unit's mask."""
+    masks = pa.LargeListArray.from_arrays(
+        pa.array([0, 1, 3, 4, 4, 6, 7], type=pa.int64()),
+        pa.array([False, True, False, True, False, True, False]),
+        mask=pa.array([False, False, True, False, False, False]),
+    )
+    compacted = pa.table({"unit_id": list("abcdef"), "partial_mask": masks})
+
+    checkpoint = _checkpoint_from_compacted(compacted.slice(1, 4))
+
+    assert checkpoint.done_unit_ids.to_pylist() == ["c"]
+    assert checkpoint.partial_masks.to_pylist() == [
+        {"unit_id": "b", "partial_mask": [True, False]},
+        {"unit_id": "d", "partial_mask": []},
+        {"unit_id": "e", "partial_mask": [False, True]},
+    ]
+
+
+def test_checkpoint_preserves_mask_alignment_across_sliced_chunks():
+    """Unit IDs and masks can have different chunk boundaries after slicing."""
+    ids = pa.chunked_array([["a", "b", "c"], ["d", "e"]])
+    masks = pa.chunked_array(
+        [[[False], [True, False]], [None, [False, True, True], [True]]],
+        type=pa.large_list(pa.bool_()),
+    )
+    compacted = pa.table({"unit_id": ids, "partial_mask": masks}).slice(1, 3)
+
+    checkpoint = _checkpoint_from_compacted(compacted)
+
+    assert checkpoint.done_unit_ids.to_pylist() == ["c"]
+    assert checkpoint.partial_masks.to_pylist() == [
+        {"unit_id": "b", "partial_mask": [True, False]},
+        {"unit_id": "d", "partial_mask": [False, True, True]},
+    ]
+
+
 def test_empty_checkpoint_skips_nothing():
     checkpoint = GeneratedIdCheckpoint()
 
@@ -183,6 +234,21 @@ def test_compacted_path_matches_the_source_path(path):
     compacted = _compact(_ids(path, [(0, every_row)], num_row_groups=1))
 
     assert _checkpoint_from_compacted(compacted).done_unit_ids.to_pylist() == [path]
+
+
+def test_partial_masks_use_64_bit_offsets():
+    """Combined masks can cover 2**31 rows even with few committed IDs.
+
+    Check the offset width on real compaction output without allocating
+    billions of booleans in a unit test.
+    """
+    compacted = _compact(
+        _ids(PATH, [(0, [0, 1, 2, 3]), (1, [2])]),
+        _ids("b.parquet", [(0, [0, 3])]),
+    )
+    masks = compacted["partial_mask"].combine_chunks()
+
+    assert masks.offsets.equals(pa.array([0, 0, 4, 8], type=pa.int64()))
 
 
 def test_partial_mask_lookup_indexes_masks_by_unit_id():
