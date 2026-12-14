@@ -14,7 +14,7 @@ make existing checkpoints unreadable.
 
 import posixpath
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Union
+from typing import Dict, Iterator, List, Mapping, Union
 
 import numpy as np
 import pyarrow as pa
@@ -301,6 +301,36 @@ def _partial_mask_lookup(partial_masks: pa.Table) -> Dict[str, np.ndarray]:
     }
 
 
+def _row_group_indices(ids: pa.StructArray) -> Iterator[Union[slice, np.ndarray]]:
+    """Yield positions for each row group in one non-empty generated-ID chunk."""
+    # Dictionary indices are local to a chunk. The reader builds one-entry
+    # dictionaries, so normally there are no per-row keys to compare.
+    keys = []
+    for name in (PATH_PREFIX_FIELD, FILE_NAME_FIELD, FRAGMENT_FIELD):
+        field = pc.dictionary_encode(ids.field(name))
+        if len(field.dictionary) > 1:
+            keys.append(field.indices.to_numpy())
+
+    if not keys:
+        yield slice(0, len(ids))
+        return
+
+    # A combined chunk can mix files and interleaved row groups. Group by
+    # integer codes, sorting only positions and leaving the payload in place.
+    order = None
+    if any(np.any(key[1:] < key[:-1]) for key in keys):
+        order = np.lexsort(keys)
+        keys = [key[order] for key in keys]
+
+    changed = np.zeros(len(ids) - 1, dtype=bool)
+    for key in keys:
+        changed |= key[1:] != key[:-1]
+    start = 0
+    for end in np.append(np.flatnonzero(changed) + 1, len(ids)):
+        yield slice(start, end) if order is None else order[start:end]
+        start = end
+
+
 def _drop_committed_rows(
     table: pa.Table, id_column: str, partial_masks: Mapping[str, np.ndarray]
 ) -> pa.Table:
@@ -321,38 +351,33 @@ def _drop_committed_rows(
     """
     if not partial_masks or table.num_rows == 0:
         return table
-    ids = table[id_column]
-    keys = pa.table(
-        {
-            PATH_PREFIX_FIELD: pc.cast(
-                pc.struct_field(ids, PATH_PREFIX_FIELD), pa.string()
-            ),
-            FILE_NAME_FIELD: pc.cast(
-                pc.struct_field(ids, FILE_NAME_FIELD), pa.string()
-            ),
-            FRAGMENT_FIELD: pc.cast(pc.struct_field(ids, FRAGMENT_FIELD), pa.int32()),
-        }
-    )
-    row_ids = _id_field(ids, ROW_ID_FIELD, pa.int32())
     drop = np.zeros(table.num_rows, dtype=bool)
-    row_groups = keys.group_by(list(keys.column_names)).aggregate([]).to_pylist()
-    for row_group in row_groups:
-        path = posixpath.join(row_group[PATH_PREFIX_FIELD], row_group[FILE_NAME_FIELD])
-        mask = partial_masks.get(_row_group_unit_id(path, row_group[FRAGMENT_FIELD]))
-        if mask is None:
+    offset = 0
+    for ids in table[id_column].iterchunks():
+        if len(ids) == 0:
             continue
-        in_row_group = np.flatnonzero(
-            pc.and_(
-                pc.and_(
-                    pc.equal(keys[PATH_PREFIX_FIELD], row_group[PATH_PREFIX_FIELD]),
-                    pc.equal(keys[FILE_NAME_FIELD], row_group[FILE_NAME_FIELD]),
-                ),
-                pc.equal(keys[FRAGMENT_FIELD], row_group[FRAGMENT_FIELD]),
-            ).to_numpy(zero_copy_only=False)
-        )
-        positions = row_ids[in_row_group]
-        covered = (positions >= 0) & (positions < len(mask))
-        drop[in_row_group[covered]] = mask[positions[covered]]
+        chunk_drop = drop[offset : offset + len(ids)]
+        offset += len(ids)
+        row_ids = ids.field(ROW_ID_FIELD).to_numpy()
+        for indices in _row_group_indices(ids):
+            first = indices.start if isinstance(indices, slice) else indices[0]
+            path = posixpath.join(
+                ids.field(PATH_PREFIX_FIELD)[first].as_py(),
+                ids.field(FILE_NAME_FIELD)[first].as_py(),
+            )
+            group = ids.field(FRAGMENT_FIELD)[first].as_py()
+            mask = partial_masks.get(_row_group_unit_id(path, group))
+            if mask is None:
+                continue
+
+            positions = row_ids[indices]
+            covered = (positions >= 0) & (positions < len(mask))
+            if covered.all():
+                chunk_drop[indices] = mask[positions]
+            else:
+                selected = np.zeros(len(positions), dtype=bool)
+                selected[covered] = mask[positions[covered]]
+                chunk_drop[indices] = selected
     if not drop.any():
         return table
     return table.filter(pa.array(~drop))
