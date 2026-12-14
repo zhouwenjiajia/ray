@@ -281,9 +281,30 @@ def _checkpoint_from_compacted(compacted: pa.Table) -> GeneratedIdCheckpoint:
     Returns:
         The checkpoint, in read-unit terms.
     """
-    is_done = pc.is_null(compacted["partial_mask"])
-    done_unit_ids = pc.filter(compacted["unit_id"], is_done).combine_chunks()
-    partial_masks = compacted.filter(pc.invert(is_done)).combine_chunks()
+    masks = compacted["partial_mask"]
+    unit_ids = compacted["unit_id"]
+    if masks.null_count == 0:
+        return GeneratedIdCheckpoint(partial_masks=compacted.combine_chunks())
+    if masks.null_count == len(masks):
+        return GeneratedIdCheckpoint(done_unit_ids=unit_ids.combine_chunks())
+
+    is_done = pc.is_null(masks)
+    done_unit_ids = pc.filter(unit_ids, is_done).combine_chunks()
+    partial_ids = pc.filter(unit_ids, pc.invert(is_done)).combine_chunks()
+
+    # Filtering a LargeList builds a 64-bit child index for every retained
+    # bit. Rebuild just the offsets from the lengths of the non-null lists.
+    # flatten() reuses the bits when possible and handles slices and null
+    # lists with non-empty backing ranges.
+    lists = masks.chunk(0) if masks.num_chunks == 1 else masks.combine_chunks()
+    lengths = pc.drop_null(pc.list_value_length(lists))
+    offsets = pa.concat_arrays(
+        [pa.array([0], type=pa.int64()), pc.cumulative_sum(lengths)]
+    )
+    partial_masks = pa.Table.from_arrays(
+        [partial_ids, pa.LargeListArray.from_arrays(offsets, lists.flatten())],
+        schema=_COMPACTED_CHECKPOINT_SCHEMA,
+    )
     return GeneratedIdCheckpoint(done_unit_ids, partial_masks)
 
 

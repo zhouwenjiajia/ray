@@ -163,6 +163,39 @@ def test_checkpoint_names_done_row_groups_and_partial_masks():
     ]
 
 
+def test_checkpoint_reuses_partial_mask_bits():
+    """Dropping completed units should only rebuild the list offsets."""
+    compacted = _compact_file_ids(
+        _ids(PATH, [(0, [0, 1, 2, 3]), (1, [0, 3]), (2, [2])])
+    )
+    original = compacted["partial_mask"].chunk(0)
+
+    checkpoint = _checkpoint_from_compacted(compacted)
+
+    masks = checkpoint.partial_masks["partial_mask"].chunk(0)
+    assert masks.offsets.to_pylist() == [0, 4, 8]
+    assert masks.values.buffers()[1].address == original.values.buffers()[1].address
+
+
+def test_checkpoint_skips_hidden_values_in_sliced_null_masks():
+    """A null list can own values that must not shift the next unit's mask."""
+    masks = pa.LargeListArray.from_arrays(
+        pa.array([0, 1, 3, 4, 4, 6, 7], type=pa.int64()),
+        pa.array([False, True, False, True, False, True, False]),
+        mask=pa.array([False, False, True, False, False, False]),
+    )
+    compacted = pa.table({"unit_id": list("abcdef"), "partial_mask": masks})
+
+    checkpoint = _checkpoint_from_compacted(compacted.slice(1, 4))
+
+    assert checkpoint.done_unit_ids.to_pylist() == ["c"]
+    assert checkpoint.partial_masks.to_pylist() == [
+        {"unit_id": "b", "partial_mask": [True, False]},
+        {"unit_id": "d", "partial_mask": []},
+        {"unit_id": "e", "partial_mask": [False, True]},
+    ]
+
+
 def test_empty_checkpoint_skips_nothing():
     checkpoint = GeneratedIdCheckpoint()
 
